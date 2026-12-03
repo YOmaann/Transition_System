@@ -12,7 +12,7 @@ pip install -r requirements.txt
 
 - `path`: input JSON file; use a directory or glob with `--batch`.
 - `--output`, `-o`: output file, or output directory in batch mode.
-- `--bound`, `-b`: limit trace steps for regular SMT export.
+- `--bound`, `-b`: maximum trace index included in SMT and property checks (default: full trace).
 - `--property-file JSON`: compile a custom property from a JSON file.
 - `--array-mode`: choose `truncate` (default), `crossproduct`, or `intact`.
 - `--max-list-items N`: cap list lengths; `0` keeps every item.
@@ -47,3 +47,27 @@ See [predicted_actual_path_property.json](example/predicted_actual_path_property
 Array expressions use `signal[index]`; bounded quantifiers use `forall(i, alias, expression)` and `exists(i, alias, expression)`.
 
 `sat` means a counterexample was found; `output_witness.smt2` returns its trace step and mapped values.
+
+### Robust finite-trace properties
+
+Add a top-level `observation_tolerances` object to a property file to model mapped
+measurements as symbolic reals within a symmetric absolute radius around each sample.
+Keys are mapping aliases; values use the alias's units. Omitted aliases remain fixed.
+Each aligned time-step value and vector element gets an independent variable.
+For example, an `ego_x` radius is in meters, while an `ego_vx` radius is in meters per
+second. Use calibrated bounds rather than guessed values.
+
+The property encoding can be selected in the GUI or with `--property-encoding auto`,
+`finite`, or `quantified`. `auto` preserves the existing behavior: a compatible property
+file with `observation_tolerances` uses finite expansion, and other files use the
+quantified encoding. If the finite form is unsupported and all tolerances are zero,
+`auto` falls back to quantified encoding. `finite` forces expansion even when the
+tolerance object is omitted (all observations are then exact); `quantified` selects the
+array and quantifier encoding. The quantified encoding rejects non-zero tolerances so
+uncertainty bounds are not silently ignored.
+
+Finite expansion enumerates one outer `forall(i, vector_alias, expression)` over the
+finite trace and one-dimensional vector entries. It emits a quantifier-free SMT query
+with witness values. `sat` means some values within the specified intervals violate the
+property; `unsat` means no such counterexample exists within those intervals. It rejects
+nested quantifiers and nested vectors.

@@ -225,13 +225,9 @@ def _default_timestamps(data: dict) -> list[float]:
     return sorted(timestamps)
 
 
-def states_at_one(data: dict, t: float,
-                  opts: TraceOptions | None = None) -> list[dict[str, Any]]:
-    if opts is None:
-        opts = TraceOptions()
-    series = discover_time_series(data) # discover lists with timestamps.
-    metadata = _metadata_dict(data, opts)
-
+def _state_at_one(t: float, opts: TraceOptions,
+                  series: dict[str, list[dict]],
+                  metadata: dict[str, Any]) -> list[dict[str, Any]]:
     per_stream: list[list[dict[str, Any]]] = []
     for stream_name, entries in series.items():
         nearest = nearest_by_time(entries, t, opts.tolerance)
@@ -253,14 +249,25 @@ def states_at_one(data: dict, t: float,
     return states
 
 
+def states_at_one(data: dict, t: float,
+                  opts: TraceOptions | None = None) -> list[dict[str, Any]]:
+    if opts is None:
+        opts = TraceOptions()
+    series = discover_time_series(data)
+    metadata = _metadata_dict(data, opts)
+    return _state_at_one(t, opts, series, metadata)
+
+
 # create a state from timestamps.
 def states_at(data: dict, timestamps: Sequence[float],
               opts: TraceOptions | None = None) -> list[dict[str, Any]]:
     if opts is None:
         opts = TraceOptions()
+    series = discover_time_series(data)
+    metadata = _metadata_dict(data, opts)
     trace: list[dict[str, Any]] = []
     for t in timestamps:
-        trace.extend(states_at_one(data, t, opts))
+        trace.extend(_state_at_one(t, opts, series, metadata))
     return trace
 
 
@@ -270,10 +277,6 @@ def build_trace(data: dict, opts: TraceOptions | None = None) -> list[dict[str, 
         opts = TraceOptions()
     timestamps = opts.timestamps if opts.timestamps is not None else _default_timestamps(data)
     return states_at(data, timestamps, opts)
-
-
-def extract_flat_trace(data: dict) -> list[dict[str, Any]]:
-    return build_trace(data, TraceOptions())
 
 
 # get unique indices where timestamp changes. ingnore dublicate time stamps.

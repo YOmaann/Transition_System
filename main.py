@@ -2,34 +2,51 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from contextlib import redirect_stdout
 import glob
-from io import StringIO
+import logging
 import os
 from pathlib import Path
+import time
 
 from trace import ArrayMode, TraceOptions
 from pipeline import from_json
+
+
+logger = logging.getLogger("trace2smt")
+
+
+def _configure_logging(log_file: str | None = None) -> None:
+    handlers = [logging.StreamHandler()]
+    if log_file:
+        handlers.append(logging.FileHandler(log_file, encoding="utf-8"))
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        handlers=handlers,
+        force=True,
+    )
+
+
 def _process_trace(task: tuple):
-    path, output, array_mode, max_list_items, bound_arg, property_file = task
-    report = StringIO()
+    path, output, array_mode, max_list_items, bound_arg, property_file, property_encoding = task
     try:
-        with redirect_stdout(report):
-            opts = TraceOptions(
-                array_mode=ArrayMode(array_mode),
-                max_list_items=max_list_items,
+        opts = TraceOptions(
+            array_mode=ArrayMode(array_mode),
+            max_list_items=max_list_items,
+        )
+        if property_file:
+            from custom_property import compile_property_from_json
+            compile_property_from_json(
+                path, Path(property_file), Path(output), opts, bound_arg, property_encoding
             )
+        else:
             ts = from_json(path, opts=opts)
-            if property_file:
-                from custom_property import compile_property
-                stats = compile_property(ts, Path(property_file), Path(output))
-                return path, [stats], None
             bound = bound_arg if bound_arg is not None else ts.profile.num_steps - 1
             ts.to_smtlib(output, bound=bound)
-            print(f"done: wrote {output}")
-        return path, report.getvalue(), None
+        return path, None
     except Exception as exc:
-        return path, report.getvalue(), f"{type(exc).__name__}: {exc}"
+        return path, f"{type(exc).__name__}: {exc}"
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -60,6 +77,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "SMT-LIB files are written to --output.",
     )
     parser.add_argument(
+        "--property-encoding", choices=["auto", "finite", "quantified"], default="auto",
+        help="Property encoding: auto uses finite expansion for compatible tolerance configs; "
+             "finite forces expansion; quantified uses array quantifiers (default: auto).",
+    )
+    parser.add_argument(
         "--jobs",
         type=int,
         default=max(1, os.cpu_count() or 1),
@@ -71,7 +93,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "-b", "--bound",
         type=int,
         default=None,
-        help="Bound on the length of traces to check (default: full trace length).",
+        help="Maximum trace index to include in SMT/property checks (default: full trace).",
     )
     parser.add_argument(
         "-o", "--output",
@@ -90,16 +112,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0,
         help="Max number of items to keep when flattening lists (0 = unbounded, keep all; default: 0).",
     )
+    parser.add_argument(
+        "--log-file", default=None, metavar="FILE",
+        help="Also write timestamped run logs to FILE.",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
-
-    opts = TraceOptions(
-        array_mode=ArrayMode(args.array_mode),
-        max_list_items=args.max_list_items,
-    )
+    _configure_logging(args.log_file)
+    logger.info("Starting trace export: %s", args.path)
 
     if args.batch:
         if args.jobs < 1:
@@ -112,10 +135,6 @@ def main(argv: list[str] | None = None) -> None:
             if not paths and source.is_file():
                 paths = [source]
         paths = [p for p in paths if p.is_file() and p.suffix.lower() == ".json"]
-        if args.property_file:
-            prefixes = ("trace_sim", "cutin_sim", "cutout_sim", "swerve_sim",
-                        "uturn_sim", "deceleration_sim")
-            paths = [p for p in paths if p.name.startswith(prefixes)]
         if not paths:
             raise SystemExit(f"No JSON trace files found for: {args.path}")
 
@@ -131,50 +150,61 @@ def main(argv: list[str] | None = None) -> None:
                 output_path = output_dir / f"{trace_path.stem}.smt2"
             tasks.append((str(trace_path), str(output_path), args.array_mode,
                           args.max_list_items, args.bound,
-                          args.property_file))
+                          args.property_file, args.property_encoding))
 
         failures = []
         property_file_count = 0
         with ProcessPoolExecutor(max_workers=min(args.jobs, len(tasks))) as pool:
             pending = [pool.submit(_process_trace, task) for task in tasks]
             for future in as_completed(pending):
-                path, report, error = future.result()
-                if args.property_file:
-                    if error:
-                        failures.append(path)
-                        print(f"ERROR processing {path}: {error}")
-                    else:
-                        property_file_count += len(report)
-                        print(f"Generated property file for {path}")
-                    continue
-                print(f"\n{'#' * 80}\nTrace: {path}\n{'#' * 80}")
-                print(report, end="")
+                path, error = future.result()
                 if error:
                     failures.append(path)
-                    print(f"ERROR processing {path}: {error}")
+                    logger.error("Failed to process %s: %s", path, error)
+                elif args.property_file:
+                    property_file_count += 1
+                    logger.info("Generated property file for %s", path)
+                else:
+                    logger.info("Exported trace %s", path)
         if args.property_file and property_file_count:
-            print(f"Generated {property_file_count} property file(s) under {output_dir}")
+            logger.info("Generated %s property file(s) under %s", property_file_count, output_dir)
         if failures:
             raise SystemExit(f"{len(failures)} of {len(paths)} traces failed")
+        logger.info("Batch complete: %s trace(s)", len(paths))
         return
 
-    print(f"Loading: {args.path}")
+    opts = TraceOptions(
+        array_mode=ArrayMode(args.array_mode),
+        max_list_items=args.max_list_items,
+    )
+
     if args.property_file:
-        from custom_property import compile_property
-        ts = from_json(args.path, opts=opts)
-        stats = compile_property(ts, Path(args.property_file), Path(args.output))
-        print(f"{stats['property']}: checked={stats['checked_steps']} "
-              f"missing={stats['missing_steps']} non_finite={stats['non_finite_steps']} "
-              f"query={stats['smt_file']}")
+        from custom_property import compile_property_from_json
+        logger.info("Loading mapped property fields: %s", args.path)
+        started = time.perf_counter()
+        stats = compile_property_from_json(
+            args.path, Path(args.property_file), Path(args.output), opts, args.bound,
+            args.property_encoding,
+        )
+        logger.info("Generated property for %s trace steps in %.2f seconds",
+                    stats["trace_steps"], time.perf_counter() - started)
+        logger.info("%s: checked=%s missing=%s non_finite=%s query=%s",
+                    stats['property'], stats['checked_steps'], stats['missing_steps'],
+                    stats['non_finite_steps'], stats['smt_file'])
         if stats["witness_smt_file"]:
-            print(f"witness query={stats['witness_smt_file']}")
+            logger.info("Witness query: %s", stats['witness_smt_file'])
+        logger.info("Export complete")
         return
-    ts = from_json(args.path, opts=opts)
 
+    logger.info("Loading: %s", args.path)
+    load_started = time.perf_counter()
+    ts = from_json(args.path, opts=opts)
+    logger.info("Loaded and aligned %s trace steps in %.2f seconds",
+                len(ts.trace), time.perf_counter() - load_started)
     bound = args.bound if args.bound is not None else ts.profile.num_steps - 1
 
     ts.to_smtlib(args.output, bound=bound)
-    print(f"done: wrote {args.output}")
+    logger.info("Done: wrote %s", args.output)
 
 
 if __name__ == "__main__":

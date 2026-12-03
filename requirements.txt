@@ -1,2 +1,3 @@
 pysmt>=0.9.6
 z3-solver
+customtkinter

@@ -1,16 +1,13 @@
 import json
 
 from generic_ts import GenericTransitionSystem
-from trace import TraceOptions, build_trace
 from profiles import profile_trace
+from trace import TraceOptions, build_trace
 
 
 def from_json(path: str, opts: TraceOptions | None = None) -> GenericTransitionSystem:
-    if opts is None:
-        opts = TraceOptions()
-    with open(path) as f:
-        data = json.load(f)
+    opts = opts or TraceOptions()
+    with open(path) as source:
+        data = json.load(source)
     trace = build_trace(data, opts)
-    profile = profile_trace(trace)
-    return GenericTransitionSystem(profile, trace=trace, model_time=True)
-
+    return GenericTransitionSystem(profile_trace(trace), trace=trace, model_time=True)
